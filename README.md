@@ -77,6 +77,41 @@ Upload the resulting ZIP through the omadia admin UI's plugin store.
 - Embeddings from different models are incomparable — the store tags itself
   with a model label and self-clears if it changes.
 
+## Privacy & the LLM boundary
+
+omadia ships a Privacy Shield (v4) that, by default (`_privacy_mode: guarded`),
+**interns every tool result server-side and hands the LLM only an identity-free
+digest** — raw tool output never reaches the model. That protection is
+automatic; this plugin does not (and should not) call it itself.
+
+The catch for a document-RAG agent: the shield is built for row/dataset-shaped
+results. The content this agent returns — prose snippets from
+`notion_semantic_search` and full pages from `read_notion_page` — is exactly the
+"document-shaped" case the shield cannot usefully summarise. Under `guarded`,
+the model would receive a digest instead of the page text, which defeats the
+agent's purpose.
+
+To make the agent answer from real content, the operator must set
+`_privacy_mode` on this plugin (in the post-install config editor) to either:
+
+- **`bypass`** — all of this plugin's tool output reaches the LLM (a
+  transparency entry is recorded in the run receipt for every call), or
+- **`per_tool`** with `_privacy_bypass_scopes` = `notion_semantic_search,
+  read_notion_page` — bypass only the content-returning tools; everything else
+  stays guarded.
+
+This is a deliberate data-governance decision: Notion page content (including
+any PII it contains) will then be sent to the configured LLM. Choose the LLM
+provider accordingly (a local/EU-hosted model for sensitive workspaces).
+
+Two paths the shield does **not** cover:
+
+- **Embeddings.** Indexing sends raw page text to the configured
+  `embeddingClient`. With the default local `@omadia/embeddings` (Ollama) this
+  stays in-tenant; a cloud embeddings provider means content leaves your box.
+- **The local index.** Chunks + embeddings are stored unencrypted in this
+  plugin's memory scope (at rest, inside your deployment).
+
 ## License
 
 [MIT](LICENSE) — Copyright (c) 2026 Marvin Vomberg
