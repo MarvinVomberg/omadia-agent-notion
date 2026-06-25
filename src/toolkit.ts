@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { Client } from './client.js';
-import { crawlAndIndex, type EmbeddingClient, type IndexResult } from './indexer.js';
+import type { EmbeddingClient, IndexResult } from './indexer.js';
 import type { SearchHit, VectorStore } from './vectorStore.js';
 
 /**
@@ -14,8 +14,9 @@ export interface ToolkitOptions {
   client: Client;
   embedder: EmbeddingClient;
   store: VectorStore;
-  chunkSize: number;
-  defaultMaxPages: number;
+  /** Locked, in-flight-coalescing reindex provided by the plugin so the tool
+   *  and the cron can never write the index concurrently. */
+  reindex: (maxPages?: number) => Promise<IndexResult>;
   log: (...args: unknown[]) => void;
 }
 
@@ -78,17 +79,7 @@ export function createToolkit(opts: ToolkitOptions): Toolkit {
     input: reindexInput,
     async run({ max_pages }) {
       opts.log('tool:reindex_notion', { max_pages });
-      const controller = new AbortController();
-      return crawlAndIndex({
-        client: opts.client,
-        embedder: opts.embedder,
-        store: opts.store,
-        chunkSize: opts.chunkSize,
-        maxPages: max_pages ?? opts.defaultMaxPages,
-        signal: controller.signal,
-        log: opts.log,
-        now: Date.now(),
-      });
+      return opts.reindex(max_pages);
     },
   };
 

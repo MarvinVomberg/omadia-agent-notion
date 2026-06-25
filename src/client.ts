@@ -9,9 +9,12 @@
  * Notion specifics handled here:
  *   - `Notion-Version: 2026-03-11` header (data-sources model + page markdown).
  *   - `/v1/search` matches TITLES only — used to enumerate pages, NOT to find
- *     content by meaning (that's the embedding index's job).
+ *     content by meaning (that's the embedding index's job). Sorted newest-
+ *     edited first so a capped crawl always refreshes the freshest pages.
  *   - `GET /v1/pages/{id}/markdown` returns ready-to-chunk Markdown in one
  *     call; `truncated`/`unknown_block_ids` are followed up automatically.
+ *   - Parent lookups (`getPageParent`, …) power the scope filter's ancestry
+ *     walk so an operator can restrict indexing to chosen pages/databases.
  *   - Rate limit: ~3 req/s per connection; 429 carries `Retry-After`. We pace
  *     conservatively because the plugin HTTP accessor also caps 60 req/min.
  */
@@ -20,6 +23,7 @@ const NOTION_BASE = 'https://api.notion.com/v1';
 const NOTION_VERSION = '2026-03-11';
 const MIN_REQUEST_INTERVAL_MS = 400; // ~2.5 req/s, under Notion's 3 req/s
 const MAX_RETRIES = 4;
+const MAX_TRUNCATION_FOLLOWUPS = 50; // bound the fan-out on giant pages
 
 export type FetchImpl = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -30,11 +34,20 @@ export interface ClientOptions {
   log: (...args: unknown[]) => void;
 }
 
+/** Notion `parent` discriminated union (the subset we walk). */
+export type NotionParent =
+  | { readonly type: 'page_id'; readonly page_id: string }
+  | { readonly type: 'block_id'; readonly block_id: string }
+  | { readonly type: 'database_id'; readonly database_id: string }
+  | { readonly type: 'data_source_id'; readonly data_source_id: string }
+  | { readonly type: 'workspace'; readonly workspace: true };
+
 export interface NotionPageRef {
   readonly id: string;
   readonly title: string;
   readonly url: string;
   readonly lastEdited: string;
+  readonly parent: NotionParent | null;
 }
 
 export interface PageMarkdown {
@@ -42,13 +55,26 @@ export interface PageMarkdown {
   readonly truncated: boolean;
 }
 
+export interface PageListing {
+  readonly pages: NotionPageRef[];
+  /** True when the crawl stopped at `maxPages` while more pages remained —
+   *  the listing is then a PREFIX, not the whole workspace. */
+  readonly truncated: boolean;
+}
+
 export interface Client {
   /** Self-test: cheap GET that validates the token. */
   ping(): Promise<void>;
-  /** Enumerate every page the integration can see (title-search, paginated). */
-  listAllPages(opts: { maxPages: number; signal?: AbortSignal }): Promise<NotionPageRef[]>;
+  /** Enumerate pages the integration can see, newest-edited first. */
+  listAllPages(opts: { maxPages: number; signal?: AbortSignal }): Promise<PageListing>;
   /** Fetch a page rendered as Markdown, following truncation. */
   pageMarkdown(pageId: string, signal?: AbortSignal): Promise<PageMarkdown>;
+  /** Parent of a page / block / data source / database, or null on error.
+   *  Used by the scope filter; failures degrade to "no parent" (stops the walk). */
+  getPageParent(id: string, signal?: AbortSignal): Promise<NotionParent | null>;
+  getBlockParent(id: string, signal?: AbortSignal): Promise<NotionParent | null>;
+  getDataSourceParent(id: string, signal?: AbortSignal): Promise<NotionParent | null>;
+  getDatabaseParent(id: string, signal?: AbortSignal): Promise<NotionParent | null>;
   dispose(): Promise<void>;
 }
 
@@ -66,6 +92,9 @@ interface NotionSearchResult {
   readonly object: string;
   readonly url?: string;
   readonly last_edited_time?: string;
+  readonly archived?: boolean;
+  readonly in_trash?: boolean;
+  readonly parent?: NotionParent;
   readonly properties?: Record<string, NotionProperty>;
 }
 
@@ -80,6 +109,10 @@ interface NotionMarkdownResponse {
   readonly markdown?: string;
   readonly truncated?: boolean;
   readonly unknown_block_ids?: string[];
+}
+
+interface NotionNodeWithParent {
+  readonly parent?: NotionParent;
 }
 
 function extractTitle(result: NotionSearchResult): string {
@@ -165,6 +198,16 @@ export function createClient(opts: ClientOptions): Client {
     }
   }
 
+  async function parentOf(path: string, signal?: AbortSignal): Promise<NotionParent | null> {
+    try {
+      const node = await request<NotionNodeWithParent>(path, { method: 'GET' }, signal);
+      return node.parent ?? null;
+    } catch (err) {
+      opts.log('notion: parent lookup failed', { path, err: String(err) });
+      return null;
+    }
+  }
+
   return {
     async ping() {
       await request<unknown>('/users/me', { method: 'GET' });
@@ -173,10 +216,12 @@ export function createClient(opts: ClientOptions): Client {
     async listAllPages({ maxPages, signal }) {
       const pages: NotionPageRef[] = [];
       let cursor: string | null = null;
+      let truncated = false;
 
       while (pages.length < maxPages) {
         const body: Record<string, unknown> = {
           filter: { value: 'page', property: 'object' },
+          sort: { direction: 'descending', timestamp: 'last_edited_time' },
           page_size: 100,
         };
         if (cursor) body.start_cursor = cursor;
@@ -193,20 +238,27 @@ export function createClient(opts: ClientOptions): Client {
 
         for (const result of resp.results) {
           if (result.object !== 'page') continue;
+          if (result.archived === true || result.in_trash === true) continue;
+          if (pages.length >= maxPages) {
+            truncated = true;
+            break;
+          }
           pages.push({
             id: result.id,
             title: extractTitle(result),
             url: result.url ?? '',
             lastEdited: result.last_edited_time ?? '',
+            parent: result.parent ?? null,
           });
-          if (pages.length >= maxPages) break;
         }
 
+        if (truncated) break;
         if (!resp.has_more || !resp.next_cursor) break;
         cursor = resp.next_cursor;
+        if (pages.length >= maxPages && resp.has_more) truncated = true;
       }
 
-      return pages;
+      return { pages, truncated };
     },
 
     async pageMarkdown(pageId, signal) {
@@ -218,11 +270,12 @@ export function createClient(opts: ClientOptions): Client {
       let markdown = first.page_markdown ?? first.markdown ?? '';
       const truncated = first.truncated === true;
 
-      // Large pages (~20k+ blocks) come back truncated with the missing
-      // block ids; re-fetch those and append. One follow-up pass is enough
-      // for the common case and keeps the request budget bounded.
+      // Large pages (~20k+ blocks) come back truncated with the missing block
+      // ids; re-fetch those and append. Bounded by MAX_TRUNCATION_FOLLOWUPS so
+      // a pathological page can't blow the request budget.
       if (truncated && Array.isArray(first.unknown_block_ids)) {
-        for (const blockId of first.unknown_block_ids) {
+        const ids = first.unknown_block_ids.slice(0, MAX_TRUNCATION_FOLLOWUPS);
+        for (const blockId of ids) {
           if (signal?.aborted) break;
           try {
             const more = await request<NotionMarkdownResponse>(
@@ -240,6 +293,11 @@ export function createClient(opts: ClientOptions): Client {
 
       return { markdown, truncated };
     },
+
+    getPageParent: (id, signal) => parentOf(`/pages/${id}`, signal),
+    getBlockParent: (id, signal) => parentOf(`/blocks/${id}`, signal),
+    getDataSourceParent: (id, signal) => parentOf(`/data_sources/${id}`, signal),
+    getDatabaseParent: (id, signal) => parentOf(`/databases/${id}`, signal),
 
     async dispose() {
       // No persistent sockets to close — fetchImpl is kernel-owned.

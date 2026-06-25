@@ -1,15 +1,23 @@
 /**
- * Crawl → chunk → embed → store. Incremental: a page is re-embedded only
- * when its `last_edited_time` changed since the last run; pages that
- * disappeared from the workspace are dropped from the index.
+ * Crawl → scope-filter → chunk → embed → store. Incremental: a page is
+ * re-embedded only when its `last_edited_time` changed since the last run.
  *
- * Runs inside a cron job (and the `reindex_notion` tool), NOT in activate()
- * — a full crawl exceeds the 10s activate budget. Respects the supplied
- * AbortSignal so deactivate / timeout cancels mid-crawl cleanly.
+ * Deletion reconciliation is the subtle part. "Not seen this crawl = deleted"
+ * is only valid for a COMPLETE crawl. So:
+ *   - complete crawl  → index entries absent from this run are dropped
+ *     (genuinely deleted, or now out of scope);
+ *   - incomplete crawl (capped by maxPages, or aborted) → pages we didn't
+ *     visit are carried over verbatim, so a partial run never loses data.
+ * Pages we DID enumerate but excluded (scope) are dropped either way.
+ *
+ * Runs inside the cron job and the `reindex_notion` tool, never in activate()
+ * (a full crawl exceeds the 10s budget). Respects the AbortSignal so
+ * deactivate / timeout cancels mid-crawl without dropping the index.
  */
 
 import { chunkMarkdown } from './chunker.js';
 import type { Client } from './client.js';
+import type { ScopeFilter } from './scope.js';
 import type { IndexData, StoredChunk, VectorStore } from './vectorStore.js';
 
 /** Minimal mirror of the kernel `embeddingClient` service (provided by
@@ -30,36 +38,41 @@ export async function crawlAndIndex(opts: {
   client: Client;
   embedder: EmbeddingClient;
   store: VectorStore;
+  scope: ScopeFilter;
   chunkSize: number;
   maxPages: number;
   signal: AbortSignal;
   log: (...args: unknown[]) => void;
   now: number;
 }): Promise<IndexResult> {
-  const { client, embedder, store, chunkSize, maxPages, signal, log, now } = opts;
+  const { client, embedder, store, scope, chunkSize, maxPages, signal, log, now } = opts;
 
   const index = await store.load();
-  const pages = await client.listAllPages({ maxPages, signal });
-  const seen = new Set<string>();
+  const { pages, truncated } = await client.listAllPages({ maxPages, signal });
+
+  // Every page id we enumerated this run (before scope filtering). Used to
+  // distinguish "saw it but excluded/deleted" from "never visited (beyond cap)".
+  const enumerated = new Set<string>(pages.map((p) => p.id));
 
   let pagesIndexed = 0;
   let pagesSkipped = 0;
-
-  // Chunks for pages we keep unchanged, carried over verbatim.
   const keptChunks: StoredChunk[] = [];
   const freshChunks: StoredChunk[] = [];
   const nextPages: IndexData['pages'] = {};
 
+  const carryChunks = (pageId: string): void => {
+    for (const c of index.chunks) {
+      if (c.pageId === pageId) keptChunks.push(c);
+    }
+  };
+
   for (const page of pages) {
     if (signal.aborted) break;
-    seen.add(page.id);
+    if (!(await scope.included(page))) continue;
 
     const prev = index.pages[page.id];
     if (prev && prev.lastEdited === page.lastEdited && prev.chunkCount > 0) {
-      // Unchanged — keep existing chunks for this page.
-      for (const c of index.chunks) {
-        if (c.pageId === page.id) keptChunks.push(c);
-      }
+      carryChunks(page.id);
       nextPages[page.id] = prev;
       pagesSkipped++;
       continue;
@@ -93,14 +106,23 @@ export async function crawlAndIndex(opts: {
         pageId: page.id,
         err: String(err),
       });
-      // Preserve prior chunks for this page so one failure doesn't drop it.
+      // Preserve prior chunks so one failure doesn't drop a page.
       if (prev) {
-        for (const c of index.chunks) {
-          if (c.pageId === page.id) keptChunks.push(c);
-        }
+        carryChunks(page.id);
         nextPages[page.id] = prev;
       }
     }
+  }
+
+  // Reconcile leftovers: index entries not (re)written above.
+  const complete = !truncated && !signal.aborted;
+  for (const [id, meta] of Object.entries(index.pages)) {
+    if (nextPages[id]) continue; // already handled this run
+    if (enumerated.has(id)) continue; // enumerated but excluded/failed → drop
+    if (complete) continue; // not present in a full crawl → deleted → drop
+    // Incomplete crawl: we never visited this page (beyond cap / aborted) — keep it.
+    nextPages[id] = meta;
+    carryChunks(id);
   }
 
   const beforePages = Object.keys(index.pages).length;

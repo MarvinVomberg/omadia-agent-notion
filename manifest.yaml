@@ -30,7 +30,10 @@ compat:
   core: ">=1.0 <2.0"
   node: ">=20"
 
-multi_instance: true
+# Single-instance: the cron job name and the memory-backed index file are
+# fixed, so one install per agent. (Multiple instances would collide on the
+# job name and the shared notion-index.json.)
+multi_instance: false
 privacy_class: "strict"
 
 # `@omadia/memory` provides the MemoryStore that backs the vector index;
@@ -66,6 +69,18 @@ setup:
       label: "Notion API Token"
       help: "Internal-Integration-Token aus https://www.notion.so/my-integrations (beginnt mit 'ntn_' bzw. 'secret_'). Der Agent sieht nur Seiten/Datenbanken, die der Integration freigegeben wurden."
       required: true
+
+    - key: "notion_root_ids"
+      type: "string"
+      label: "Indexierte Roots (optional)"
+      help: "Komma-/Zeilen-getrennte Liste von Seiten- oder Datenbank-IDs (UUID oder Notion-URL). Leer = alles Freigegebene wird indexiert. Mit Werten werden nur diese Seiten/Datenbanken UND alles darunter indexiert. Primäre Einschränkung bleibt die Notion-Freigabe an die Integration."
+      required: false
+
+    - key: "notion_exclude_ids"
+      type: "string"
+      label: "Ausgeschlossene Roots (optional)"
+      help: "Komma-/Zeilen-getrennte Seiten-/Datenbank-IDs, die (samt Unterbaum) NICHT indexiert werden. Hat Vorrang vor den Roots."
+      required: false
 
     - key: "reindex_cron"
       type: "string"
