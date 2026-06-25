@@ -83,10 +83,33 @@ export function createToolkit(opts: ToolkitOptions): Toolkit {
     },
   };
 
-  const tools = [semanticSearch, readPage, reindex] as unknown as readonly ToolDescriptor<
-    unknown,
-    unknown
-  >[];
+  // Dynamic setup-options provider (omadia post-install picker): returns the
+  // top-level Notion pages the integration can see, as selectable roots for
+  // `notion_root_ids`. Tagged via the manifest field's `options_provider`.
+  const listRootsInput = z.object({}).passthrough();
+  const listRoots: ToolDescriptor<
+    z.infer<typeof listRootsInput>,
+    Array<{ value: string; label: string; group?: string }>
+  > = {
+    id: 'list_notion_roots',
+    description:
+      'Listet die obersten Notion-Seiten (Top-Level), die als Index-Roots auswählbar sind.',
+    input: listRootsInput,
+    async run() {
+      opts.log('tool:list_notion_roots');
+      const { pages } = await opts.client.listAllPages({ maxPages: 500 });
+      return pages
+        .filter((p) => p.parent?.type === 'workspace')
+        .map((p) => ({ value: p.id, label: p.title, group: 'Seite' }));
+    },
+  };
+
+  const tools = [
+    semanticSearch,
+    readPage,
+    reindex,
+    listRoots,
+  ] as unknown as readonly ToolDescriptor<unknown, unknown>[];
 
   return {
     tools,

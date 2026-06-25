@@ -73,8 +73,13 @@ setup:
     - key: "notion_root_ids"
       type: "string"
       label: "Indexierte Roots (optional)"
-      help: "Komma-/Zeilen-getrennte Liste von Seiten- oder Datenbank-IDs (UUID oder Notion-URL). Leer = alles Freigegebene wird indexiert. Mit Werten werden nur diese Seiten/Datenbanken UND alles darunter indexiert. Primäre Einschränkung bleibt die Notion-Freigabe an die Integration."
+      help: "Wähle die Top-Level-Seiten, die (samt Unterbaum) indexiert werden. Leer = alles Freigegebene. Die Liste wird nach dem Installieren live aus deinem Notion-Workspace geladen. Primäre Einschränkung bleibt die Notion-Freigabe an die Integration."
       required: false
+      # Dynamic post-install picker: the omadia config editor fetches choices
+      # from this plugin's `list_notion_roots` tool and stores the picks as a
+      # JSON-encoded string[]. `type` stays `string` (fully backward-compatible).
+      options_provider: "list_notion_roots"
+      multi: true
 
     - key: "notion_exclude_ids"
       type: "string"
@@ -189,6 +194,23 @@ capabilities:
     side_effects: "write"
     idempotent: false
     timeout_ms: 120000
+
+  - id: "list_notion_roots"
+    description: "Listet die obersten Notion-Seiten (Top-Level), die als Index-Roots auswählbar sind. Primär vom Setup-Picker genutzt; liefert [{value,label,group}]."
+    input_schema:
+      type: "object"
+      properties: {}
+    output_schema:
+      type: "array"
+      items:
+        type: "object"
+        properties:
+          value: { type: "string" }
+          label: { type: "string" }
+          group: { type: "string" }
+    side_effects: "read"
+    idempotent: true
+    timeout_ms: 20000
 
 playbook:
   when_to_use: |

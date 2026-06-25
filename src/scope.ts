@@ -30,12 +30,31 @@ export function normalizeNotionId(raw: string): string {
   return hex.length >= 32 ? hex.slice(-32) : hex;
 }
 
-/** Split a comma/whitespace-separated config string into normalized ids. */
-export function parseIdList(raw: string | undefined): string[] {
-  if (!raw) return [];
-  return raw
-    .split(/[\s,]+/)
-    .map((s) => normalizeNotionId(s))
+/** Normalize a config value into a list of ids. Accepts the multiselect shape
+ *  (a real `string[]` or a JSON-encoded `'["id",…]'`) and the legacy
+ *  comma/whitespace-separated string, so old and new installs both work. */
+export function parseIdList(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  let parts: unknown[];
+  if (Array.isArray(raw)) {
+    parts = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        parts = Array.isArray(parsed) ? parsed : [];
+      } catch {
+        parts = trimmed.split(/[\s,]+/);
+      }
+    } else {
+      parts = trimmed.split(/[\s,]+/);
+    }
+  } else {
+    return [];
+  }
+  return parts
+    .map((s) => (typeof s === 'string' ? normalizeNotionId(s) : ''))
     .filter((s) => s.length === 32);
 }
 
