@@ -1,0 +1,31 @@
+{
+  "name": "@omadia/agent-notion",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/plugin.js",
+  "description": "Notion Knowledge Agent for omadia — semantic search over a Notion workspace via a self-built embedding index.",
+  "license": "MIT",
+  "homepage": "https://github.com/MarvinVomberg/omadia-agent-notion",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MarvinVomberg/omadia-agent-notion.git"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build-zip.mjs",
+    "clean": "rm -rf dist out"
+  },
+  "peerDependencies": {
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0",
+    "zod": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

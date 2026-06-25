@@ -1,0 +1,235 @@
+schema_version: "1"
+
+# ===========================================================================
+# Notion RAG Agent
+# ---------------------------------------------------------------------------
+# Reads a Notion workspace and answers from it. Notion's REST `/v1/search`
+# matches TITLES ONLY (no full-text/semantic search), so this agent builds
+# its OWN embedding index: a cron job crawls pages → markdown → chunks →
+# embeddings (via the kernel `embeddingClient` service) → a JSON vector store
+# in plugin memory. `notion_semantic_search` then cosine-ranks locally.
+# ===========================================================================
+
+identity:
+  id: "@omadia/agent-notion"
+  kind: "agent"
+  domain: "notion"
+  name: "Notion Knowledge Agent"
+  version: "0.1.0"
+  description: "Durchsucht einen Notion-Workspace semantisch und beantwortet Fragen daraus. Baut einen eigenen Embedding-Index (Notions API kennt nur Titel-Suche), hält ihn per Cron inkrementell aktuell und liefert die relevantesten Seiten-Abschnitte als Kontext."
+  authors:
+    - name: "Marvin Vomberg"
+      url: "https://github.com/MarvinVomberg"
+  license: "MIT"
+  categories:
+    - "documents"
+    - "productivity"
+    - "knowledge"
+
+compat:
+  core: ">=1.0 <2.0"
+  node: ">=20"
+
+multi_instance: true
+privacy_class: "strict"
+
+# `@omadia/memory` provides the MemoryStore that backs the vector index;
+# listed so the kernel activates it before this agent.
+depends_on:
+  - "@omadia/memory"
+
+# Hard-requires the kernel `embeddingClient` service (provided by
+# `@omadia/embeddings`). The resolver activates embeddings strictly before
+# this agent; without it `ctx.services.get('embeddingClient')` is undefined
+# and activate() refuses to start.
+requires:
+  - "embeddingClient@^1"
+
+lifecycle:
+  entry: "dist/plugin.js"
+  hooks:
+    onInstall: false
+    onConfigure: true
+    onActivate: true
+    onDeactivate: true
+    onUninstall: true
+    onMigrate: true
+  uninstall_policy:
+    entities: "delete"
+    memory: "delete"
+    secrets: "delete"
+
+setup:
+  fields:
+    - key: "notion_api_token"
+      type: "secret"
+      label: "Notion API Token"
+      help: "Internal-Integration-Token aus https://www.notion.so/my-integrations (beginnt mit 'ntn_' bzw. 'secret_'). Der Agent sieht nur Seiten/Datenbanken, die der Integration freigegeben wurden."
+      required: true
+
+    - key: "reindex_cron"
+      type: "string"
+      label: "Re-Index Cron"
+      help: "Croner-Syntax. Wie oft der Workspace neu gecrawlt wird. Default: alle 6 Stunden."
+      required: false
+      default: "0 */6 * * *"
+
+    - key: "crawl_max_pages"
+      type: "integer"
+      label: "Max. Seiten pro Crawl"
+      help: "Obere Schranke pro Index-Lauf. Schützt vor Notions Rate-Limit (3 req/s) und dem Plugin-HTTP-Cap (60 req/min). Große Workspaces brauchen mehrere Läufe."
+      required: false
+      default: 200
+
+    - key: "chunk_size"
+      type: "integer"
+      label: "Chunk-Größe (Zeichen)"
+      help: "Ziel-Länge eines Embedding-Chunks. Default: 1500."
+      required: false
+      default: 1500
+
+    - key: "request_timeout_ms"
+      type: "integer"
+      label: "Request-Timeout (ms)"
+      required: false
+      default: 20000
+
+  self_test: true
+
+llm:
+  prefers:
+    - capabilities: ["tool_use", "long_context"]
+      min_context: 200000
+      class: "frontier"
+      temperature_hint: 0.1
+  fallback_allowed: true
+
+capabilities:
+  - id: "notion_semantic_search"
+    description: "Findet die thematisch relevantesten Abschnitte im indexierten Notion-Workspace per Embedding-Ähnlichkeit. Dies ist der Standard-Weg, um Inhalte nach Bedeutung (nicht nur nach Titel) zu finden."
+    input_schema:
+      type: "object"
+      required: ["query"]
+      properties:
+        query:
+          type: "string"
+          minLength: 1
+          maxLength: 1000
+          description: "Natürlichsprachliche Suchanfrage."
+        top_k:
+          type: "integer"
+          minimum: 1
+          maximum: 20
+          description: "Anzahl der zurückgegebenen Abschnitte. Default: 6."
+    output_schema:
+      type: "array"
+      items:
+        type: "object"
+        properties:
+          pageTitle: { type: "string" }
+          pageUrl: { type: "string" }
+          snippet: { type: "string" }
+          score: { type: "number" }
+    side_effects: "read"
+    idempotent: true
+    timeout_ms: 20000
+
+  - id: "read_notion_page"
+    description: "Lädt den vollständigen Inhalt einer Notion-Seite als Markdown. Nutze dies, wenn ein semantisches Such-Ergebnis vertieft werden soll oder eine konkrete Seiten-ID bekannt ist."
+    input_schema:
+      type: "object"
+      required: ["page_id"]
+      properties:
+        page_id:
+          type: "string"
+          description: "Notion Page-ID (UUID, mit oder ohne Bindestriche)."
+    output_schema:
+      type: "object"
+      properties:
+        pageId: { type: "string" }
+        markdown: { type: "string" }
+        truncated: { type: "boolean" }
+    side_effects: "read"
+    idempotent: true
+    timeout_ms: 20000
+
+  - id: "reindex_notion"
+    description: "Crawlt den Workspace und aktualisiert den Embedding-Index inkrementell (nur geänderte/neue Seiten werden neu eingebettet). Manuell anstoßen für die Erst-Indexierung oder nach größeren Notion-Änderungen — sonst läuft der Cron-Job."
+    input_schema:
+      type: "object"
+      properties:
+        max_pages:
+          type: "integer"
+          minimum: 1
+          maximum: 1000
+          description: "Optionale Obergrenze für diesen Lauf. Ohne Wert gilt crawl_max_pages aus dem Setup."
+    output_schema:
+      type: "object"
+      properties:
+        pagesIndexed: { type: "integer" }
+        pagesSkipped: { type: "integer" }
+        pagesRemoved: { type: "integer" }
+        chunks: { type: "integer" }
+        durationMs: { type: "integer" }
+    side_effects: "write"
+    idempotent: false
+    timeout_ms: 120000
+
+playbook:
+  when_to_use: |
+    Für Fragen, die aus dem internen Notion-Wissen beantwortet werden:
+    "Was steht in unserem Onboarding-Doc zu X?", "Finde die Spec zu Feature Y",
+    "Was haben wir zu Thema Z dokumentiert?". Starte mit
+    `notion_semantic_search`; vertiefe Treffer bei Bedarf mit
+    `read_notion_page`. `reindex_notion` nur, wenn der Index leer/veraltet ist.
+  combines_with: []
+  not_for:
+    - "Schreiben/Ändern von Notion-Seiten (read-only)"
+    - "Suche über Seiten, die der Integration nicht freigegeben wurden"
+    - "Echtzeit-Inhalte — der Index ist so frisch wie der letzte Crawl"
+
+  example_prompts:
+    - "Was sagt unser Notion zur Urlaubsregelung?"
+    - "Finde die Architektur-Notizen zum Billing-Service."
+    - "Indexiere meinen Notion-Workspace neu."
+
+entities:
+  produces: []
+  consumes: []
+
+skills:
+  - id: "notion_expert_system"
+    kind: "prompt_partial"
+    path: "skills/notion-expert.md"
+    description: "Rolle, Tonalität und Arbeitsweise für den Notion-Knowledge-Agent."
+    shareable: false
+
+permissions:
+  memory:
+    reads:
+      - "agent:@omadia/agent-notion:*"
+    writes:
+      - "agent:@omadia/agent-notion:*"
+  graph:
+    reads: []
+    writes: []
+  network:
+    outbound:
+      - "api.notion.com"
+  filesystem:
+    scratch: false
+
+integrations: []
+
+# The re-index cron is registered programmatically in activate() (with the
+# operator-configured `reindex_cron`), so no static declaration here.
+jobs: []
+
+ui:
+  settings_schema: null
+  commands:
+    - id: "reindex_now"
+      label: "Notion-Index aktualisieren"
+      capability: "reindex_notion"
+      trigger: null
+  dashboard_cards: []
