@@ -16,7 +16,7 @@ identity:
   domain: "notion"
   name: "Notion Knowledge Agent"
   version: "0.1.0"
-  description: "Durchsucht einen Notion-Workspace semantisch und beantwortet Fragen daraus. Baut einen eigenen Embedding-Index (Notions API kennt nur Titel-Suche), hält ihn per Cron inkrementell aktuell und liefert die relevantesten Seiten-Abschnitte als Kontext."
+  description: "Semantically searches a Notion workspace and answers questions from it. Builds its own embedding index (Notion's API only does title search), keeps it incrementally fresh via cron, and returns the most relevant page sections as context."
   authors:
     - name: "Marvin Vomberg"
       url: "https://github.com/MarvinVomberg"
@@ -67,13 +67,13 @@ setup:
     - key: "notion_api_token"
       type: "secret"
       label: "Notion API Token"
-      help: "Internal-Integration-Token aus https://www.notion.so/my-integrations (beginnt mit 'ntn_' bzw. 'secret_'). Der Agent sieht nur Seiten/Datenbanken, die der Integration freigegeben wurden."
+      help: "Internal-integration token from https://www.notion.so/my-integrations (starts with 'ntn_' or 'secret_'). The agent only sees pages/databases that have been shared with the integration."
       required: true
 
     - key: "notion_root_ids"
       type: "string"
-      label: "Indexierte Roots (optional)"
-      help: "Wähle die Top-Level-Seiten, die (samt Unterbaum) indexiert werden. Leer = alles Freigegebene. Die Liste wird nach dem Installieren live aus deinem Notion-Workspace geladen. Primäre Einschränkung bleibt die Notion-Freigabe an die Integration."
+      label: "Indexed roots (optional)"
+      help: "Pick the top-level pages to index (including everything beneath them). Empty = everything shared. The list is loaded live from your Notion workspace after install. The primary restriction is still what you share with the integration in Notion."
       required: false
       # Dynamic post-install picker: the omadia config editor fetches choices
       # from this plugin's `list_notion_roots` tool and stores the picks as a
@@ -83,34 +83,34 @@ setup:
 
     - key: "notion_exclude_ids"
       type: "string"
-      label: "Ausgeschlossene Roots (optional)"
-      help: "Komma-/Zeilen-getrennte Seiten-/Datenbank-IDs, die (samt Unterbaum) NICHT indexiert werden. Hat Vorrang vor den Roots."
+      label: "Excluded roots (optional)"
+      help: "Comma-/newline-separated page or database IDs that will NOT be indexed (including their subtrees). Takes precedence over the roots."
       required: false
 
     - key: "reindex_cron"
       type: "string"
-      label: "Re-Index Cron"
-      help: "Croner-Syntax. Wie oft der Workspace neu gecrawlt wird. Default: alle 6 Stunden."
+      label: "Re-index cron"
+      help: "Croner syntax. How often the workspace is re-crawled. Default: every 6 hours."
       required: false
       default: "0 */6 * * *"
 
     - key: "crawl_max_pages"
       type: "integer"
-      label: "Max. Seiten pro Crawl"
-      help: "Obere Schranke pro Index-Lauf. Schützt vor Notions Rate-Limit (3 req/s) und dem Plugin-HTTP-Cap (60 req/min). Große Workspaces brauchen mehrere Läufe."
+      label: "Max pages per crawl"
+      help: "Upper bound per index run. Protects against Notion's rate limit (3 req/s) and the plugin HTTP cap (60 req/min). Large workspaces need several runs."
       required: false
       default: 200
 
     - key: "chunk_size"
       type: "integer"
-      label: "Chunk-Größe (Zeichen)"
-      help: "Ziel-Länge eines Embedding-Chunks. Default: 1500."
+      label: "Chunk size (characters)"
+      help: "Target length of an embedding chunk. Default: 1500."
       required: false
       default: 1500
 
     - key: "request_timeout_ms"
       type: "integer"
-      label: "Request-Timeout (ms)"
+      label: "Request timeout (ms)"
       required: false
       default: 20000
 
@@ -126,7 +126,7 @@ llm:
 
 capabilities:
   - id: "notion_semantic_search"
-    description: "Findet die thematisch relevantesten Abschnitte im indexierten Notion-Workspace per Embedding-Ähnlichkeit. Dies ist der Standard-Weg, um Inhalte nach Bedeutung (nicht nur nach Titel) zu finden."
+    description: "Finds the most topically relevant sections in the indexed Notion workspace by embedding similarity. This is the default way to find content by meaning (not just by title)."
     input_schema:
       type: "object"
       required: ["query"]
@@ -135,12 +135,12 @@ capabilities:
           type: "string"
           minLength: 1
           maxLength: 1000
-          description: "Natürlichsprachliche Suchanfrage."
+          description: "Natural-language search query."
         top_k:
           type: "integer"
           minimum: 1
           maximum: 20
-          description: "Anzahl der zurückgegebenen Abschnitte. Default: 6."
+          description: "Number of sections to return. Default: 6."
     output_schema:
       type: "array"
       items:
@@ -155,14 +155,14 @@ capabilities:
     timeout_ms: 20000
 
   - id: "read_notion_page"
-    description: "Lädt den vollständigen Inhalt einer Notion-Seite als Markdown. Nutze dies, wenn ein semantisches Such-Ergebnis vertieft werden soll oder eine konkrete Seiten-ID bekannt ist."
+    description: "Loads the full content of a Notion page as Markdown. Use this to go deeper on a semantic-search hit, or when a specific page ID is known."
     input_schema:
       type: "object"
       required: ["page_id"]
       properties:
         page_id:
           type: "string"
-          description: "Notion Page-ID (UUID, mit oder ohne Bindestriche)."
+          description: "Notion page ID (UUID, with or without dashes)."
     output_schema:
       type: "object"
       properties:
@@ -174,7 +174,7 @@ capabilities:
     timeout_ms: 20000
 
   - id: "reindex_notion"
-    description: "Crawlt den Workspace und aktualisiert den Embedding-Index inkrementell (nur geänderte/neue Seiten werden neu eingebettet). Manuell anstoßen für die Erst-Indexierung oder nach größeren Notion-Änderungen — sonst läuft der Cron-Job."
+    description: "Crawls the workspace and updates the embedding index incrementally (only changed/new pages are re-embedded). Trigger manually for the first index or after large Notion changes — otherwise the cron job handles it."
     input_schema:
       type: "object"
       properties:
@@ -182,7 +182,7 @@ capabilities:
           type: "integer"
           minimum: 1
           maximum: 1000
-          description: "Optionale Obergrenze für diesen Lauf. Ohne Wert gilt crawl_max_pages aus dem Setup."
+          description: "Optional cap for this run. Without a value, crawl_max_pages from setup applies."
     output_schema:
       type: "object"
       properties:
@@ -196,7 +196,7 @@ capabilities:
     timeout_ms: 120000
 
   - id: "list_notion_roots"
-    description: "Listet die obersten Notion-Seiten (Top-Level), die als Index-Roots auswählbar sind. Primär vom Setup-Picker genutzt; liefert [{value,label,group}]."
+    description: "Lists the top-level Notion pages that can be selected as index roots. Used primarily by the setup picker; returns [{value,label,group}]."
     input_schema:
       type: "object"
       properties: {}
@@ -214,21 +214,21 @@ capabilities:
 
 playbook:
   when_to_use: |
-    Für Fragen, die aus dem internen Notion-Wissen beantwortet werden:
-    "Was steht in unserem Onboarding-Doc zu X?", "Finde die Spec zu Feature Y",
-    "Was haben wir zu Thema Z dokumentiert?". Starte mit
-    `notion_semantic_search`; vertiefe Treffer bei Bedarf mit
-    `read_notion_page`. `reindex_notion` nur, wenn der Index leer/veraltet ist.
+    For questions answered from internal Notion knowledge:
+    "What does our onboarding doc say about X?", "Find the spec for feature Y",
+    "What have we documented about topic Z?". Start with
+    `notion_semantic_search`; go deeper with `read_notion_page` when needed.
+    Use `reindex_notion` only when the index is empty or stale.
   combines_with: []
   not_for:
-    - "Schreiben/Ändern von Notion-Seiten (read-only)"
-    - "Suche über Seiten, die der Integration nicht freigegeben wurden"
-    - "Echtzeit-Inhalte — der Index ist so frisch wie der letzte Crawl"
+    - "Writing/editing Notion pages (read-only)"
+    - "Searching pages that were not shared with the integration"
+    - "Real-time content — the index is only as fresh as the last crawl"
 
   example_prompts:
-    - "Was sagt unser Notion zur Urlaubsregelung?"
-    - "Finde die Architektur-Notizen zum Billing-Service."
-    - "Indexiere meinen Notion-Workspace neu."
+    - "What does our Notion say about the vacation policy?"
+    - "Find the architecture notes for the billing service."
+    - "Re-index my Notion workspace."
 
 entities:
   produces: []
@@ -238,7 +238,7 @@ skills:
   - id: "notion_expert_system"
     kind: "prompt_partial"
     path: "skills/notion-expert.md"
-    description: "Rolle, Tonalität und Arbeitsweise für den Notion-Knowledge-Agent."
+    description: "Role, tone, and working style for the Notion Knowledge Agent."
     shareable: false
 
 permissions:
@@ -266,7 +266,7 @@ ui:
   settings_schema: null
   commands:
     - id: "reindex_now"
-      label: "Notion-Index aktualisieren"
+      label: "Refresh Notion index"
       capability: "reindex_notion"
       trigger: null
   dashboard_cards: []

@@ -66,14 +66,14 @@ export async function activate(ctx: PluginContext): Promise<AgentHandle> {
     if (chunks === 0) {
       ctx.status.report({
         state: 'needs_action',
-        title: 'Index leer',
-        detail: 'Workspace noch nicht indexiert — "reindex_notion" anstoßen oder den Cron abwarten.',
+        title: 'Index empty',
+        detail: 'Workspace not indexed yet — run "reindex_notion" or wait for the cron.',
       });
     } else {
       ctx.status.report({
         state: 'ok',
-        title: 'Indexiert',
-        detail: `${pages} Seiten, ${chunks} Chunks${rootIds.length ? ` (auf ${rootIds.length} Root(s) eingeschränkt)` : ''}.`,
+        title: 'Indexed',
+        detail: `${pages} pages, ${chunks} chunks${rootIds.length ? ` (restricted to ${rootIds.length} root(s))` : ''}.`,
       });
     }
   };

@@ -49,7 +49,7 @@ export function createToolkit(opts: ToolkitOptions): Toolkit {
   const semanticSearch: ToolDescriptor<z.infer<typeof semanticSearchInput>, SearchHit[]> = {
     id: 'notion_semantic_search',
     description:
-      'Findet die relevantesten Abschnitte im indexierten Notion-Workspace per Embedding-Ähnlichkeit.',
+      'Finds the most relevant sections in the indexed Notion workspace by embedding similarity.',
     input: semanticSearchInput,
     async run({ query, top_k }) {
       opts.log('tool:notion_semantic_search', { query, top_k });
@@ -63,7 +63,7 @@ export function createToolkit(opts: ToolkitOptions): Toolkit {
     { pageId: string; markdown: string; truncated: boolean }
   > = {
     id: 'read_notion_page',
-    description: 'Lädt den vollständigen Inhalt einer Notion-Seite als Markdown.',
+    description: 'Loads the full content of a Notion page as Markdown.',
     input: readPageInput,
     async run({ page_id }) {
       opts.log('tool:read_notion_page', { page_id });
@@ -75,7 +75,7 @@ export function createToolkit(opts: ToolkitOptions): Toolkit {
   const reindex: ToolDescriptor<z.infer<typeof reindexInput>, IndexResult> = {
     id: 'reindex_notion',
     description:
-      'Crawlt den Workspace und aktualisiert den Embedding-Index inkrementell.',
+      'Crawls the workspace and updates the embedding index incrementally.',
     input: reindexInput,
     async run({ max_pages }) {
       opts.log('tool:reindex_notion', { max_pages });
@@ -93,14 +93,14 @@ export function createToolkit(opts: ToolkitOptions): Toolkit {
   > = {
     id: 'list_notion_roots',
     description:
-      'Listet die obersten Notion-Seiten (Top-Level), die als Index-Roots auswählbar sind.',
+      'Lists the top-level Notion pages that can be selected as index roots.',
     input: listRootsInput,
     async run() {
       opts.log('tool:list_notion_roots');
       const { pages } = await opts.client.listAllPages({ maxPages: 500 });
       return pages
         .filter((p) => p.parent?.type === 'workspace')
-        .map((p) => ({ value: p.id, label: p.title, group: 'Seite' }));
+        .map((p) => ({ value: p.id, label: p.title, group: 'Page' }));
     },
   };
 
