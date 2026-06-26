@@ -1,36 +1,38 @@
 /**
- * Vector store backed by the per-plugin memory accessor.
+ * Sharded vector store over the per-plugin memory accessor.
  *
- * The whole index is one JSON file under the plugin's memory scope. Kept lean:
- * per chunk we store ONLY the embedded content + its vector + the page id; no
- * redundant per-chunk navigation (title/url/chunkIndex). Per page we keep just
- * what's needed to drive incremental updates and scope pruning: `lastEdited`
- * (skip re-embedding when Notion's value isn't newer), `parent` (re-evaluate
- * scope without re-fetching), and `chunkCount`.
+ * `ctx.memory` is an ABSTRACTION — it can be filesystem-backed
+ * (@omadia/memory's FilesystemMemoryStore) OR Postgres-backed
+ * (PostgresMemoryStore, one row per file in `memory_files`). To respect a
+ * DB-backed store we do NOT keep one giant blob (that becomes a single huge
+ * row, fully rewritten on every reindex). Instead the index is sharded:
  *
- * NOTE: the dominant size is the embedding vector itself (768 floats as JSON),
- * not the metadata — for real shrinkage encode vectors as base64 Float32 or
- * move to pgvector (see README "Scaling").
+ *   pages.json            → { version, model, pages: { [pageId]: PageMeta } }
+ *                           small manifest (one modest row); drives incremental
+ *                           updates + scope pruning without reading shards.
+ *   pages/<pageId>.json   → ChunkBody[] for that page (text + embedding).
+ *                           one modest row PER PAGE — reindex writes only the
+ *                           pages that changed and deletes removed ones.
  *
- * Layout (`INDEX_FILE`):
- *   {
- *     version, model,
- *     pages:  { [pageId]: { lastEdited, parent?, chunkCount } },
- *     chunks: [ { pageId, text, embedding } ]
- *   }
+ * Search needs every chunk, so on first query we read all shards once and hold
+ * them in an in-memory cache (invalidated on any write). Per-query cost is then
+ * just the cosine scan, not N row reads.
+ *
+ * The embedding vector dominates size (768 floats); base64-Float32 or pgvector
+ * is the lever for further shrinkage (see README "Scaling").
  */
 
 import type { MemoryAccessor } from '@omadia/plugin-api';
 
 import type { NotionParent } from './client.js';
 
-const INDEX_FILE = 'notion-index.json';
-// v2: lean schema (dropped per-chunk pageTitle/pageUrl/chunkIndex and per-page
-// title/url). Bumping forces a clean rebuild of any v1 index.
+const META_FILE = 'pages.json';
+const PAGES_DIR = 'pages';
+// v2: lean, sharded schema. Bumping discards any incompatible prior manifest.
 const INDEX_VERSION = 2;
 
-export interface StoredChunk {
-  readonly pageId: string;
+/** A page's chunk as stored in its shard (pageId comes from the shard path). */
+export interface ChunkBody {
   readonly text: string;
   readonly embedding: number[];
 }
@@ -38,16 +40,15 @@ export interface StoredChunk {
 export interface PageMeta {
   readonly lastEdited: string;
   readonly chunkCount: number;
-  /** Notion parent pointer, persisted so the indexer can re-evaluate scope
-   *  for a stored page without re-fetching it. Absent on legacy entries. */
+  /** Notion parent pointer — lets the indexer re-evaluate scope for a stored
+   *  page without re-fetching it. Absent on legacy entries. */
   readonly parent?: NotionParent | null;
 }
 
-export interface IndexData {
+interface MetaFile {
   version: number;
   model: string;
   pages: Record<string, PageMeta>;
-  chunks: StoredChunk[];
 }
 
 export interface SearchHit {
@@ -79,14 +80,18 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-function emptyIndex(model: string): IndexData {
-  return { version: INDEX_VERSION, model, pages: {}, chunks: [] };
-}
-
 export interface VectorStore {
-  load(): Promise<IndexData>;
-  save(data: IndexData): Promise<void>;
+  /** Read the page manifest (cheap — no shard reads). */
+  loadMeta(): Promise<Record<string, PageMeta>>;
+  /** Persist the page manifest. */
+  saveMeta(pages: Record<string, PageMeta>): Promise<void>;
+  /** Write one page's chunks (one shard row). */
+  writePage(pageId: string, chunks: readonly ChunkBody[]): Promise<void>;
+  /** Remove one page's shard. */
+  deletePage(pageId: string): Promise<void>;
+  /** Cosine-rank all indexed chunks against the query embedding. */
   search(queryEmbedding: number[], topK: number): Promise<SearchHit[]>;
+  /** Coarse counts for the status badge (from the manifest, no shard reads). */
   stats(): Promise<{ pages: number; chunks: number }>;
 }
 
@@ -95,39 +100,74 @@ export function createVectorStore(opts: {
   model: string;
   log: (...args: unknown[]) => void;
 }): VectorStore {
-  async function load(): Promise<IndexData> {
-    if (!(await opts.memory.exists(INDEX_FILE))) return emptyIndex(opts.model);
+  const { memory, model, log } = opts;
+  const shardPath = (pageId: string): string => `${PAGES_DIR}/${pageId}.json`;
+
+  // In-memory cache of all chunks for search. Built lazily, dropped on writes.
+  let cache: Array<{ pageId: string; text: string; embedding: number[] }> | null = null;
+
+  async function loadMeta(): Promise<Record<string, PageMeta>> {
+    if (!(await memory.exists(META_FILE))) return {};
     try {
-      const raw = await opts.memory.readFile(INDEX_FILE);
-      const parsed = JSON.parse(raw) as Partial<IndexData>;
-      if (parsed.version !== INDEX_VERSION || parsed.model !== opts.model) {
-        // Schema or embedding-model changed — discard rather than mix vectors
-        // from different models (incomparable spaces) or shapes.
-        opts.log('notion-index: incompatible index discarded', {
+      const parsed = JSON.parse(await memory.readFile(META_FILE)) as Partial<MetaFile>;
+      if (parsed.version !== INDEX_VERSION || parsed.model !== model) {
+        // Schema or embedding-model changed — start fresh rather than mix
+        // incomparable vectors. Old shards for absent pages become orphans
+        // that are never read (not in the manifest); present pages get
+        // overwritten as they are re-indexed.
+        log('notion-index: incompatible manifest discarded', {
           haveVersion: parsed.version,
           haveModel: parsed.model,
         });
-        return emptyIndex(opts.model);
+        return {};
       }
-      return {
-        version: INDEX_VERSION,
-        model: opts.model,
-        pages: parsed.pages ?? {},
-        chunks: parsed.chunks ?? [],
-      };
+      return parsed.pages ?? {};
     } catch (err) {
-      opts.log('notion-index: load failed, starting empty', { err: String(err) });
-      return emptyIndex(opts.model);
+      log('notion-index: manifest load failed, starting empty', { err: String(err) });
+      return {};
     }
   }
 
-  async function save(data: IndexData): Promise<void> {
-    await opts.memory.writeFile(INDEX_FILE, JSON.stringify(data));
+  async function saveMeta(pages: Record<string, PageMeta>): Promise<void> {
+    const file: MetaFile = { version: INDEX_VERSION, model, pages };
+    await memory.writeFile(META_FILE, JSON.stringify(file));
+    cache = null;
+  }
+
+  async function writePage(pageId: string, chunks: readonly ChunkBody[]): Promise<void> {
+    await memory.writeFile(shardPath(pageId), JSON.stringify(chunks));
+    cache = null;
+  }
+
+  async function deletePage(pageId: string): Promise<void> {
+    const path = shardPath(pageId);
+    if (await memory.exists(path)) await memory.delete(path);
+    cache = null;
+  }
+
+  async function buildCache(): Promise<
+    Array<{ pageId: string; text: string; embedding: number[] }>
+  > {
+    const meta = await loadMeta();
+    const all: Array<{ pageId: string; text: string; embedding: number[] }> = [];
+    for (const pageId of Object.keys(meta)) {
+      const path = shardPath(pageId);
+      try {
+        if (!(await memory.exists(path))) continue;
+        const chunks = JSON.parse(await memory.readFile(path)) as ChunkBody[];
+        for (const c of chunks) {
+          all.push({ pageId, text: c.text, embedding: c.embedding });
+        }
+      } catch (err) {
+        log('notion-index: shard read failed (skipped)', { pageId, err: String(err) });
+      }
+    }
+    return all;
   }
 
   async function search(queryEmbedding: number[], topK: number): Promise<SearchHit[]> {
-    const data = await load();
-    const scored = data.chunks.map((chunk) => ({
+    if (cache === null) cache = await buildCache();
+    const scored = cache.map((chunk) => ({
       chunk,
       score: cosineSimilarity(queryEmbedding, chunk.embedding),
     }));
@@ -141,9 +181,11 @@ export function createVectorStore(opts: {
   }
 
   async function stats(): Promise<{ pages: number; chunks: number }> {
-    const data = await load();
-    return { pages: Object.keys(data.pages).length, chunks: data.chunks.length };
+    const meta = await loadMeta();
+    let chunks = 0;
+    for (const m of Object.values(meta)) chunks += m.chunkCount;
+    return { pages: Object.keys(meta).length, chunks };
   }
 
-  return { load, save, search, stats };
+  return { loadMeta, saveMeta, writePage, deletePage, search, stats };
 }

@@ -1,24 +1,27 @@
 /**
- * Crawl → scope-filter → chunk → embed → store. Incremental: a page is
- * re-embedded only when its `last_edited_time` changed since the last run.
+ * Crawl → scope-filter → chunk → embed → store, sharded per page.
  *
- * Deletion reconciliation is the subtle part. "Not seen this crawl = deleted"
- * is only valid for a COMPLETE crawl. So:
- *   - complete crawl  → index entries absent from this run are dropped
- *     (genuinely deleted, or now out of scope);
- *   - incomplete crawl (capped by maxPages, or aborted) → pages we didn't
- *     visit are carried over verbatim, so a partial run never loses data.
- * Pages we DID enumerate but excluded (scope) are dropped either way.
+ * Incremental + DB-friendly: a page's shard is (re)written only when its
+ * `last_edited_time` is newer than what we stored; unchanged pages are left
+ * untouched (no read, no write); pages that are deleted/unshared in Notion or
+ * fall outside the current scope are explicitly removed via `deletePage`. This
+ * keeps writes granular — one modest row per changed page — so a Postgres-
+ * backed memory store never rewrites a single giant blob.
+ *
+ * Deletion reconciliation: "not seen this crawl = deleted" only holds for a
+ * COMPLETE crawl. On an incomplete crawl (capped by maxPages or aborted) we
+ * keep pages we didn't visit — UNLESS they're now out of scope (re-evaluated
+ * from the stored parent), so a narrowed scope still prunes orphaned content.
+ * Pages we DID enumerate but excluded are dropped either way.
  *
  * Runs inside the cron job and the `reindex_notion` tool, never in activate()
- * (a full crawl exceeds the 10s budget). Respects the AbortSignal so
- * deactivate / timeout cancels mid-crawl without dropping the index.
+ * (a full crawl exceeds the 10s budget). Respects the AbortSignal.
  */
 
 import { chunkMarkdown } from './chunker.js';
 import type { Client, NotionPageRef } from './client.js';
 import type { ScopeFilter } from './scope.js';
-import type { IndexData, StoredChunk, VectorStore } from './vectorStore.js';
+import type { ChunkBody, PageMeta, VectorStore } from './vectorStore.js';
 
 /** Minimal mirror of the kernel `embeddingClient` service (provided by
  *  `@omadia/embeddings`, consumed via ctx.services.get('embeddingClient')). */
@@ -47,35 +50,26 @@ export async function crawlAndIndex(opts: {
 }): Promise<IndexResult> {
   const { client, embedder, store, scope, chunkSize, maxPages, signal, log, now } = opts;
 
-  const index = await store.load();
+  const meta = await store.loadMeta();
   const { pages, truncated } = await client.listAllPages({ maxPages, signal });
 
-  // Every page id we enumerated this run (before scope filtering). Used to
-  // distinguish "saw it but excluded/deleted" from "never visited (beyond cap)".
+  // Every page id enumerated this run (before scope filtering) — distinguishes
+  // "saw it but excluded/deleted" from "never visited (beyond cap)".
   const enumerated = new Set<string>(pages.map((p) => p.id));
 
   let pagesIndexed = 0;
   let pagesSkipped = 0;
-  const keptChunks: StoredChunk[] = [];
-  const freshChunks: StoredChunk[] = [];
-  const nextPages: IndexData['pages'] = {};
-
-  const carryChunks = (pageId: string): void => {
-    for (const c of index.chunks) {
-      if (c.pageId === pageId) keptChunks.push(c);
-    }
-  };
+  const nextMeta: Record<string, PageMeta> = {};
 
   for (const page of pages) {
     if (signal.aborted) break;
     if (!(await scope.included(page))) continue;
 
-    const prev = index.pages[page.id];
-    // Skip re-embedding when Notion's lastEdited is not newer than what we
-    // already have (equal or older → no change worth re-embedding).
-    if (prev && prev.chunkCount > 0 && page.lastEdited <= prev.lastEdited) {
-      carryChunks(page.id);
-      nextPages[page.id] = { ...prev, parent: page.parent };
+    const prev = meta[page.id];
+    // Skip when Notion's lastEdited is not newer than the stored value. A
+    // failed embed leaves no `prev` (see catch), so it retries next run.
+    if (prev && page.lastEdited <= prev.lastEdited) {
+      nextMeta[page.id] = { ...prev, parent: page.parent };
       pagesSkipped++;
       continue;
     }
@@ -83,75 +77,75 @@ export async function crawlAndIndex(opts: {
     try {
       const { markdown } = await client.pageMarkdown(page.id, signal);
       const pieces = chunkMarkdown(markdown, chunkSize);
-      let count = 0;
+      const chunks: ChunkBody[] = [];
       for (const text of pieces) {
         if (signal.aborted) break;
         // The title is prepended only to enrich the EMBEDDING; it is not stored.
         const embedding = await embedder.embed(`${page.title}\n\n${text}`);
-        freshChunks.push({ pageId: page.id, text, embedding });
-        count++;
+        chunks.push({ text, embedding });
       }
-      nextPages[page.id] = {
+      if (chunks.length > 0) await store.writePage(page.id, chunks);
+      else await store.deletePage(page.id); // empty page → no shard row
+      nextMeta[page.id] = {
         lastEdited: page.lastEdited,
-        chunkCount: count,
+        chunkCount: chunks.length,
         parent: page.parent,
       };
       pagesIndexed++;
     } catch (err) {
-      log('notion-index: page failed (kept previous if any)', {
-        pageId: page.id,
-        err: String(err),
-      });
-      // Preserve prior chunks so one failure doesn't drop a page.
-      if (prev) {
-        carryChunks(page.id);
-        nextPages[page.id] = { ...prev, parent: page.parent };
-      }
+      log('notion-index: page failed', { pageId: page.id, err: String(err) });
+      // Keep the previously-indexed shard if there was one; a brand-new page
+      // that fails is simply not recorded, so it retries on the next run.
+      if (prev) nextMeta[page.id] = { ...prev, parent: page.parent };
     }
   }
 
-  // Reconcile leftovers: index entries not (re)written above.
+  // Reconcile stored pages we didn't (re)write above, and delete their shards.
   const complete = !truncated && !signal.aborted;
-  for (const [id, meta] of Object.entries(index.pages)) {
-    if (nextPages[id]) continue; // already handled this run
-    if (enumerated.has(id)) continue; // enumerated but excluded/failed → drop
-    if (complete) continue; // not present in a full crawl → deleted → drop
-    // Incomplete crawl: this page wasn't enumerated (beyond cap / aborted).
-    // Keep it ONLY if it is still in scope under the CURRENT config — so a
-    // narrowed scope (root removed / exclude added) prunes orphaned content
-    // even when the page isn't re-enumerated. Legacy entries without a stored
-    // parent can't be re-scoped here, so keep them (a full crawl prunes later).
-    if (meta.parent !== undefined) {
+  const removed: string[] = [];
+  for (const [id, m] of Object.entries(meta)) {
+    if (nextMeta[id]) continue; // handled this run
+    if (enumerated.has(id)) {
+      removed.push(id); // enumerated but excluded/failed-without-prev → drop
+      continue;
+    }
+    if (complete) {
+      removed.push(id); // absent from a full crawl → deleted/unshared → drop
+      continue;
+    }
+    // Incomplete crawl: page not visited (beyond cap / aborted). Keep it only
+    // if it is still in scope under the CURRENT config (re-evaluated from the
+    // stored parent), so a narrowed scope prunes orphaned content too. Legacy
+    // entries without a stored parent can't be re-scoped → keep (a full crawl
+    // prunes later).
+    if (m.parent !== undefined) {
       // Scope only reads id + parent; title/url are unused here.
       const ref: NotionPageRef = {
         id,
         title: '',
         url: '',
-        lastEdited: meta.lastEdited,
-        parent: meta.parent,
+        lastEdited: m.lastEdited,
+        parent: m.parent,
       };
-      if (!(await scope.included(ref))) continue; // out of scope now → drop
+      if (!(await scope.included(ref))) {
+        removed.push(id);
+        continue;
+      }
     }
-    nextPages[id] = meta;
-    carryChunks(id);
+    nextMeta[id] = m; // carry over (shard untouched)
   }
 
-  const beforePages = Object.keys(index.pages).length;
-  const pagesRemoved = Math.max(0, beforePages - Object.keys(nextPages).length);
+  for (const id of removed) await store.deletePage(id);
+  await store.saveMeta(nextMeta);
 
-  const merged: IndexData = {
-    version: index.version,
-    model: index.model,
-    pages: nextPages,
-    chunks: [...keptChunks, ...freshChunks],
-  };
-  await store.save(merged);
+  let chunks = 0;
+  for (const m of Object.values(nextMeta)) chunks += m.chunkCount;
 
   return {
     pagesIndexed,
     pagesSkipped,
-    pagesRemoved,
-    chunks: merged.chunks.length,
+    pagesRemoved: removed.length,
+    chunks,
     durationMs: Date.now() - now,
   };
 }

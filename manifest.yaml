@@ -36,17 +36,21 @@ compat:
 multi_instance: false
 privacy_class: "strict"
 
-# `@omadia/memory` provides the MemoryStore that backs the vector index;
-# listed so the kernel activates it before this agent.
-depends_on:
-  - "@omadia/memory"
+# Depend on CAPABILITIES, not specific provider plugin-ids, so the index works
+# with whichever backend the operator installed:
+#   - embeddingClient@1 — provided by @omadia/embeddings (Ollama compute).
+#   - memoryStore@1      — the /memories store; provided by EITHER
+#                          @omadia/memory (filesystem) OR @omadia/memory-postgres
+#                          (Postgres). They're mutually exclusive and both
+#                          declare memoryStore@1, so requiring the capability
+#                          (not the id) resolves to whichever is active.
+# The resolver activates both providers before this agent; absent → activate()
+# refuses to start with a clear error.
+depends_on: []
 
-# Hard-requires the kernel `embeddingClient` service (provided by
-# `@omadia/embeddings`). The resolver activates embeddings strictly before
-# this agent; without it `ctx.services.get('embeddingClient')` is undefined
-# and activate() refuses to start.
 requires:
   - "embeddingClient@^1"
+  - "memoryStore@^1"
 
 lifecycle:
   entry: "dist/plugin.js"

@@ -61,15 +61,24 @@ Upload the resulting ZIP through the omadia admin UI's plugin store.
 ## Contracts
 
 - `requires: ["embeddingClient@^1"]` → `ctx.services.get('embeddingClient')`
-- `depends_on: ["@omadia/memory"]` → `ctx.memory` backs the vector store
+- `requires: ["memoryStore@^1"]` → `ctx.memory` backs the index. Resolves to
+  EITHER `@omadia/memory` (filesystem) or `@omadia/memory-postgres` (Postgres) —
+  it depends on the capability, not a specific provider id.
 - `permissions.network.outbound: ["api.notion.com"]` → `ctx.http.fetch`
 - Pins `Notion-Version: 2026-03-11` (page-markdown endpoint + data sources).
 
 ## Scaling notes
 
-- The index is a **single JSON file** in plugin memory. Comfortable for a few
-  hundred pages; for large workspaces, shard the store (per-page files + an
-  in-memory ANN) — that's the first thing to change.
+- **Sharded storage.** The index is split across `ctx.memory`: a small
+  `pages.json` manifest (page → `{lastEdited, parent, chunkCount}`) plus one
+  `pages/<pageId>.json` shard per page (its `{text, embedding}` chunks). A
+  reindex writes only the pages that changed and deletes removed ones — so a
+  Postgres-backed memory store gets granular per-page rows, never one giant
+  blob rewritten each run. Search reads all shards once into an in-memory
+  cache (invalidated on write), so per-query cost is just the cosine scan.
+- **The embedding vector still dominates size** (768 floats as JSON ≈ 11 KB
+  per chunk). For real shrinkage encode vectors as base64-Float32 (~4×) or
+  move the vectors to pgvector — that's the next lever, not the metadata.
 - Notion rate-limits ~3 req/s; the plugin HTTP accessor caps **60 req/min**
   (the tighter bound). The client paces itself and honours `Retry-After`;
   `crawl_max_pages` bounds a single run, so very large workspaces fill in over
