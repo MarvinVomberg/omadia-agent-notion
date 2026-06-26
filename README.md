@@ -67,18 +67,27 @@ Upload the resulting ZIP through the omadia admin UI's plugin store.
 - `permissions.network.outbound: ["api.notion.com"]` → `ctx.http.fetch`
 - Pins `Notion-Version: 2026-03-11` (page-markdown endpoint + data sources).
 
+## Storage
+
+The index uses a `VectorStore` interface with two implementations, chosen at
+activation by what the deployment provides:
+
+- **pgvector (preferred).** When the shared `graphPool` service is available
+  (Postgres deployments — i.e. `@omadia/knowledge-graph-neon` +
+  `@omadia/memory-postgres`), embeddings live in a native `vector` column and
+  ranking is `ORDER BY embedding <=> $query` **in the database** (exact KNN).
+  Tables: `notion_pages` + `notion_chunks` + `notion_index_meta`, scoped by
+  `agent_id`. No JSON-float bloat, no loading the index into JS, granular
+  per-page upserts. For very large corpora pin the vector dimension and add an
+  hnsw index — the column is dimension-free today for model flexibility.
+- **Sharded memory (fallback).** Filesystem/in-memory deployments (no
+  `graphPool`) use `ctx.memory`: a small `pages.json` manifest + one
+  `pages/<pageId>.json` shard per page; reindex writes only changed pages,
+  search reads shards once into an in-memory cache. Here the embedding vector
+  dominates file size (~11 KB/chunk as JSON) — fine for a few hundred pages.
+
 ## Scaling notes
 
-- **Sharded storage.** The index is split across `ctx.memory`: a small
-  `pages.json` manifest (page → `{lastEdited, parent, chunkCount}`) plus one
-  `pages/<pageId>.json` shard per page (its `{text, embedding}` chunks). A
-  reindex writes only the pages that changed and deletes removed ones — so a
-  Postgres-backed memory store gets granular per-page rows, never one giant
-  blob rewritten each run. Search reads all shards once into an in-memory
-  cache (invalidated on write), so per-query cost is just the cosine scan.
-- **The embedding vector still dominates size** (768 floats as JSON ≈ 11 KB
-  per chunk). For real shrinkage encode vectors as base64-Float32 (~4×) or
-  move the vectors to pgvector — that's the next lever, not the metadata.
 - Notion rate-limits ~3 req/s; the plugin HTTP accessor caps **60 req/min**
   (the tighter bound). The client paces itself and honours `Retry-After`;
   `crawl_max_pages` bounds a single run, so very large workspaces fill in over

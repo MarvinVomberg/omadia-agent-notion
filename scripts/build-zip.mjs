@@ -50,6 +50,9 @@ await build({
     '@omadia/channel-sdk',
     'zod',
     'express',
+    // `pg` is a type-only import (the Pool instance comes from the graphPool
+    // service); kept external so it's never pulled into the bundle.
+    'pg',
   ],
 });
 

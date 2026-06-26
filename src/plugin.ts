@@ -1,9 +1,12 @@
+import type { Pool } from 'pg';
+
 import { createClient } from './client.js';
 import { crawlAndIndex, type EmbeddingClient, type IndexResult } from './indexer.js';
+import { createPgVectorStore } from './pgVectorStore.js';
 import { createScopeFilter, parseIdList } from './scope.js';
 import { createToolkit, type Toolkit } from './toolkit.js';
 import type { PluginContext } from '@omadia/plugin-api';
-import { createVectorStore } from './vectorStore.js';
+import { createVectorStore, type VectorStore } from './vectorStore.js';
 
 export const AGENT_ID = '@omadia/agent-notion' as const;
 
@@ -30,11 +33,6 @@ export async function activate(ctx: PluginContext): Promise<AgentHandle> {
       'agent-notion: ctx.http missing — manifest must declare permissions.network.outbound (api.notion.com)',
     );
   }
-  if (!ctx.memory) {
-    throw new Error(
-      'agent-notion: ctx.memory missing — manifest must declare permissions.memory + depends_on @omadia/memory',
-    );
-  }
 
   const embedder = ctx.services.get<EmbeddingClient>('embeddingClient');
   if (!embedder) {
@@ -43,7 +41,6 @@ export async function activate(ctx: PluginContext): Promise<AgentHandle> {
     );
   }
 
-  const memory = ctx.memory;
   const token = await ctx.secrets.require('notion_api_token');
   const timeoutMs = ctx.config.get<number>('request_timeout_ms') ?? DEFAULT_TIMEOUT_MS;
   const chunkSize = ctx.config.get<number>('chunk_size') ?? DEFAULT_CHUNK_SIZE;
@@ -59,7 +56,28 @@ export async function activate(ctx: PluginContext): Promise<AgentHandle> {
   await client.ping();
   ctx.log('self-test ok', { rootIds: rootIds.length, excludeIds: excludeIds.length });
 
-  const store = createVectorStore({ memory, model: EMBEDDING_INDEX_MODEL, log: ctx.log });
+  // Prefer a real pgvector store when Postgres is available (the shared
+  // `graphPool` from @omadia/knowledge-graph-neon, transitively up whenever
+  // memoryStore resolves to @omadia/memory-postgres). Otherwise fall back to
+  // the sharded memory store (filesystem deployments).
+  const pgPool = ctx.services.get<Pool>('graphPool');
+  let store: VectorStore;
+  if (pgPool) {
+    store = createPgVectorStore({
+      pool: pgPool,
+      agentId: ctx.agentId,
+      model: EMBEDDING_INDEX_MODEL,
+      log: ctx.log,
+    });
+    ctx.log('vector store: pgvector (graphPool)');
+  } else if (ctx.memory) {
+    store = createVectorStore({ memory: ctx.memory, model: EMBEDDING_INDEX_MODEL, log: ctx.log });
+    ctx.log('vector store: sharded memory (no graphPool)');
+  } else {
+    throw new Error(
+      'agent-notion: no vector store available — need either graphPool (Postgres) or ctx.memory (memoryStore@1)',
+    );
+  }
 
   const refreshStatus = async (): Promise<void> => {
     const { pages, chunks } = await store.stats();
