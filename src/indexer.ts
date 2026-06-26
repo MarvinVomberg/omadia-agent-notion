@@ -16,7 +16,7 @@
  */
 
 import { chunkMarkdown } from './chunker.js';
-import type { Client } from './client.js';
+import type { Client, NotionPageRef } from './client.js';
 import type { ScopeFilter } from './scope.js';
 import type { IndexData, StoredChunk, VectorStore } from './vectorStore.js';
 
@@ -73,7 +73,7 @@ export async function crawlAndIndex(opts: {
     const prev = index.pages[page.id];
     if (prev && prev.lastEdited === page.lastEdited && prev.chunkCount > 0) {
       carryChunks(page.id);
-      nextPages[page.id] = prev;
+      nextPages[page.id] = { ...prev, parent: page.parent };
       pagesSkipped++;
       continue;
     }
@@ -99,6 +99,7 @@ export async function crawlAndIndex(opts: {
         url: page.url,
         lastEdited: page.lastEdited,
         chunkCount: chunkIndex,
+        parent: page.parent,
       };
       pagesIndexed++;
     } catch (err) {
@@ -109,7 +110,7 @@ export async function crawlAndIndex(opts: {
       // Preserve prior chunks so one failure doesn't drop a page.
       if (prev) {
         carryChunks(page.id);
-        nextPages[page.id] = prev;
+        nextPages[page.id] = { ...prev, parent: page.parent };
       }
     }
   }
@@ -120,7 +121,21 @@ export async function crawlAndIndex(opts: {
     if (nextPages[id]) continue; // already handled this run
     if (enumerated.has(id)) continue; // enumerated but excluded/failed → drop
     if (complete) continue; // not present in a full crawl → deleted → drop
-    // Incomplete crawl: we never visited this page (beyond cap / aborted) — keep it.
+    // Incomplete crawl: this page wasn't enumerated (beyond cap / aborted).
+    // Keep it ONLY if it is still in scope under the CURRENT config — so a
+    // narrowed scope (root removed / exclude added) prunes orphaned content
+    // even when the page isn't re-enumerated. Legacy entries without a stored
+    // parent can't be re-scoped here, so keep them (a full crawl prunes later).
+    if (meta.parent !== undefined) {
+      const ref: NotionPageRef = {
+        id,
+        title: meta.title,
+        url: meta.url,
+        lastEdited: meta.lastEdited,
+        parent: meta.parent,
+      };
+      if (!(await scope.included(ref))) continue; // out of scope now → drop
+    }
     nextPages[id] = meta;
     carryChunks(id);
   }

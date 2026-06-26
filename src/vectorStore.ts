@@ -16,6 +16,8 @@
 
 import type { MemoryAccessor } from '@omadia/plugin-api';
 
+import type { NotionParent } from './client.js';
+
 const INDEX_FILE = 'notion-index.json';
 const INDEX_VERSION = 1;
 
@@ -33,6 +35,10 @@ export interface PageMeta {
   readonly url: string;
   readonly lastEdited: string;
   readonly chunkCount: number;
+  /** Notion parent pointer, persisted so the indexer can re-evaluate scope
+   *  for a stored page without re-fetching it. Absent on indexes written by
+   *  older versions (treated as "scope unknown" → kept conservatively). */
+  readonly parent?: NotionParent | null;
 }
 
 export interface IndexData {
