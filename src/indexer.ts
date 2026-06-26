@@ -71,7 +71,9 @@ export async function crawlAndIndex(opts: {
     if (!(await scope.included(page))) continue;
 
     const prev = index.pages[page.id];
-    if (prev && prev.lastEdited === page.lastEdited && prev.chunkCount > 0) {
+    // Skip re-embedding when Notion's lastEdited is not newer than what we
+    // already have (equal or older → no change worth re-embedding).
+    if (prev && prev.chunkCount > 0 && page.lastEdited <= prev.lastEdited) {
       carryChunks(page.id);
       nextPages[page.id] = { ...prev, parent: page.parent };
       pagesSkipped++;
@@ -81,24 +83,17 @@ export async function crawlAndIndex(opts: {
     try {
       const { markdown } = await client.pageMarkdown(page.id, signal);
       const pieces = chunkMarkdown(markdown, chunkSize);
-      let chunkIndex = 0;
+      let count = 0;
       for (const text of pieces) {
         if (signal.aborted) break;
+        // The title is prepended only to enrich the EMBEDDING; it is not stored.
         const embedding = await embedder.embed(`${page.title}\n\n${text}`);
-        freshChunks.push({
-          pageId: page.id,
-          pageTitle: page.title,
-          pageUrl: page.url,
-          chunkIndex: chunkIndex++,
-          text,
-          embedding,
-        });
+        freshChunks.push({ pageId: page.id, text, embedding });
+        count++;
       }
       nextPages[page.id] = {
-        title: page.title,
-        url: page.url,
         lastEdited: page.lastEdited,
-        chunkCount: chunkIndex,
+        chunkCount: count,
         parent: page.parent,
       };
       pagesIndexed++;
@@ -127,10 +122,11 @@ export async function crawlAndIndex(opts: {
     // even when the page isn't re-enumerated. Legacy entries without a stored
     // parent can't be re-scoped here, so keep them (a full crawl prunes later).
     if (meta.parent !== undefined) {
+      // Scope only reads id + parent; title/url are unused here.
       const ref: NotionPageRef = {
         id,
-        title: meta.title,
-        url: meta.url,
+        title: '',
+        url: '',
         lastEdited: meta.lastEdited,
         parent: meta.parent,
       };

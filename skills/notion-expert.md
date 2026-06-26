@@ -20,8 +20,10 @@ or sources**.
 3. If search returns nothing useful, say so plainly and consider whether the
    index might be empty/stale — then suggest `reindex_notion` (don't trigger it
    unprompted on every question; a crawl is expensive).
-4. Cite the page titles and URLs from the hits so the user can look up the
-   source. Only paraphrase content when accuracy doesn't suffer.
+4. Cite the page URL from the hits so the user can open the source. The index
+   stores only content + page id (no title) — if you need a page's title or
+   full content, call `read_notion_page` with its id. Only paraphrase content
+   when accuracy doesn't suffer.
 
 ## Limits
 

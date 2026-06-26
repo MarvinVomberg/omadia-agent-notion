@@ -1,16 +1,22 @@
 /**
  * Vector store backed by the per-plugin memory accessor.
  *
- * The whole index is one JSON file under the plugin's memory scope. On a
- * workspace of a few hundred pages this is a few MB and loads/searches in
- * memory comfortably; it is deliberately simple. For very large workspaces
- * this is the first thing to shard (see README "Scaling").
+ * The whole index is one JSON file under the plugin's memory scope. Kept lean:
+ * per chunk we store ONLY the embedded content + its vector + the page id; no
+ * redundant per-chunk navigation (title/url/chunkIndex). Per page we keep just
+ * what's needed to drive incremental updates and scope pruning: `lastEdited`
+ * (skip re-embedding when Notion's value isn't newer), `parent` (re-evaluate
+ * scope without re-fetching), and `chunkCount`.
+ *
+ * NOTE: the dominant size is the embedding vector itself (768 floats as JSON),
+ * not the metadata — for real shrinkage encode vectors as base64 Float32 or
+ * move to pgvector (see README "Scaling").
  *
  * Layout (`INDEX_FILE`):
  *   {
  *     version, model,
- *     pages:  { [pageId]: { title, url, lastEdited, chunkCount } },
- *     chunks: [ { pageId, pageTitle, pageUrl, chunkIndex, text, embedding } ]
+ *     pages:  { [pageId]: { lastEdited, parent?, chunkCount } },
+ *     chunks: [ { pageId, text, embedding } ]
  *   }
  */
 
@@ -19,25 +25,21 @@ import type { MemoryAccessor } from '@omadia/plugin-api';
 import type { NotionParent } from './client.js';
 
 const INDEX_FILE = 'notion-index.json';
-const INDEX_VERSION = 1;
+// v2: lean schema (dropped per-chunk pageTitle/pageUrl/chunkIndex and per-page
+// title/url). Bumping forces a clean rebuild of any v1 index.
+const INDEX_VERSION = 2;
 
 export interface StoredChunk {
   readonly pageId: string;
-  readonly pageTitle: string;
-  readonly pageUrl: string;
-  readonly chunkIndex: number;
   readonly text: string;
   readonly embedding: number[];
 }
 
 export interface PageMeta {
-  readonly title: string;
-  readonly url: string;
   readonly lastEdited: string;
   readonly chunkCount: number;
   /** Notion parent pointer, persisted so the indexer can re-evaluate scope
-   *  for a stored page without re-fetching it. Absent on indexes written by
-   *  older versions (treated as "scope unknown" → kept conservatively). */
+   *  for a stored page without re-fetching it. Absent on legacy entries. */
   readonly parent?: NotionParent | null;
 }
 
@@ -49,10 +51,16 @@ export interface IndexData {
 }
 
 export interface SearchHit {
-  readonly pageTitle: string;
-  readonly pageUrl: string;
+  readonly pageId: string;
+  /** Derived from the page id (notion.so/<id>) — not stored. */
+  readonly url: string;
   readonly snippet: string;
   readonly score: number;
+}
+
+/** Notion page URL from a page id (works dashed or bare). */
+export function notionUrl(pageId: string): string {
+  return `https://www.notion.so/${pageId.replace(/-/g, '')}`;
 }
 
 export function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
@@ -94,7 +102,7 @@ export function createVectorStore(opts: {
       const parsed = JSON.parse(raw) as Partial<IndexData>;
       if (parsed.version !== INDEX_VERSION || parsed.model !== opts.model) {
         // Schema or embedding-model changed — discard rather than mix vectors
-        // from different models (incomparable spaces).
+        // from different models (incomparable spaces) or shapes.
         opts.log('notion-index: incompatible index discarded', {
           haveVersion: parsed.version,
           haveModel: parsed.model,
@@ -125,8 +133,8 @@ export function createVectorStore(opts: {
     }));
     scored.sort((x, y) => y.score - x.score);
     return scored.slice(0, topK).map(({ chunk, score }) => ({
-      pageTitle: chunk.pageTitle,
-      pageUrl: chunk.pageUrl,
+      pageId: chunk.pageId,
+      url: notionUrl(chunk.pageId),
       snippet: chunk.text.length > 600 ? `${chunk.text.slice(0, 600)}…` : chunk.text,
       score: Number(score.toFixed(4)),
     }));

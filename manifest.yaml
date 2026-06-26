@@ -146,8 +146,8 @@ capabilities:
       items:
         type: "object"
         properties:
-          pageTitle: { type: "string" }
-          pageUrl: { type: "string" }
+          pageId: { type: "string" }
+          url: { type: "string" }
           snippet: { type: "string" }
           score: { type: "number" }
     side_effects: "read"
